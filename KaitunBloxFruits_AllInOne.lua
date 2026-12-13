@@ -1,6 +1,6 @@
 --[[
     Kaitun Blox Fruits - Bản Đóng Gói All-in-One
-    Ngày tạo: 2026-12-12 18:19:43
+    Ngày tạo: 2026-12-13 12:13:24
     An toàn nạp lại (Hot-Reload): Tự động chạy __KaitunCleanup() dọn phiên cũ trước khi khởi động.
     Cấu hình tùy chọn qua getgenv().Configs hoặc getgenv().KaitunConfig trước khi chạy script:
       - AutoHop = false (mặc định an toàn; hoặc bật Hop Fruits / Hop Near trong getgenv().Configs)
@@ -287,6 +287,7 @@ local DefaultConfig = {
 
 	-- Các boss có đồ rớt ngoài danh sách nếu đang spawn sẵn vẫn tự đánh "may thì ra"
 	FarmOpportunisticBosses = true,
+	AutoFactory = true,
 }
 
 local function deepCopy(tbl)
@@ -472,6 +473,19 @@ function Core.EnsureTeam()
 	end
 	local targetTeam = (MergedConfig.Team == "Marines") and "Marines" or "Pirates"
 	Core.InvokeCommF("SetTeam", targetTeam)
+	if LocalPlayer.Team ~= nil then
+		return true
+	end
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local ts = pg and pg:FindFirstChild("TeamSelection")
+	if ts and ts.Enabled and type(firesignal) == "function" then
+		local btnName = (targetTeam == "Marines") and "marine" or "pirate"
+		local btn = ts:FindFirstChild(btnName, true)
+		if btn and btn:IsA("GuiButton") then
+			pcall(firesignal, btn.MouseButton1Click)
+			pcall(firesignal, btn.Activated)
+		end
+	end
 	return LocalPlayer.Team ~= nil
 end
 
@@ -896,9 +910,67 @@ end
 
 pcall(loadCachedMelees)
 
+local fruitPriceCache = nil
+local function getFruitPrice(fruitKey)
+	if not fruitPriceCache then
+		fruitPriceCache = {}
+		pcall(function()
+			local shopMod = ReplicatedStorage:FindFirstChild("Shop")
+			local shopTbl = shopMod and require(shopMod)
+			if type(shopTbl) == "table" and type(shopTbl.LEGACY_BELI_ITEMS) == "table" then
+				for k, v in pairs(shopTbl.LEGACY_BELI_ITEMS) do
+					if type(v) == "table" and tonumber(v.Price) then
+						fruitPriceCache[normalizeKey(k)] = tonumber(v.Price)
+					end
+				end
+			end
+		end)
+		if not next(fruitPriceCache) then
+			local ok, list = Core.InvokeCommF("GetFruits", false)
+			if ok and type(list) == "table" then
+				for _, entry in ipairs(list) do
+					if type(entry) == "table" and entry.Name and tonumber(entry.Price) then
+						fruitPriceCache[normalizeKey(entry.Name)] = tonumber(entry.Price)
+					end
+				end
+			end
+		end
+	end
+	local norm = normalizeKey(fruitKey)
+	if fruitPriceCache[norm] then
+		return fruitPriceCache[norm]
+	end
+	local short = norm:gsub("%-.*", "")
+	if short ~= "" and fruitPriceCache[short .. "-" .. short] then
+		return fruitPriceCache[short .. "-" .. short]
+	end
+	return 0
+end
+
+local ProtectedTrevorFruits = {
+	["buddha-buddha"] = true,
+	["buddha fruit"] = true,
+	["portal-portal"] = true,
+	["portal fruit"] = true,
+}
+
 function State.RefreshInventory()
 	local inv = {}
 	local ownedFruits = {}
+	local seenFruits = {}
+
+	local function addOwnedFruit(fName, count, price)
+		local norm = normalizeKey(fName)
+		if norm == "" or seenFruits[norm] then return end
+		seenFruits[norm] = true
+		local short = tostring(fName):gsub("%-.*", "")
+		table.insert(ownedFruits, {
+			Name = tostring(fName),
+			Short = short,
+			Count = tonumber(count) or 1,
+			Price = tonumber(price) or 0,
+		})
+	end
 
 	-- Nguồn 1: ItemReplicationService + Economy.ItemId
 	if irsModule and itemIdModule and itemIdModule._IDS then
@@ -915,13 +987,18 @@ function State.RefreshInventory()
 					local mas = tonumber(irsModule:ReadItem(irsModule.KEYS.MASTERY, id.ItemId)) or 0
 					if isOwned == true or qty > 0 then
 						local key = id.StorageKey or entry.Name or tostring(id.ItemId)
-						upsertInvItem(inv, key, math.max(qty, 1), id.Type or "Item", mas, 0)
-						-- Hỗ trợ map tên ngắn cho Trái ác quỷ (vd "Rocket-Rocket" -> "Rocket Fruit")
+						local itemPrice = 0
+						if id.Type == "PhysicalMoveset" then
+							itemPrice = getFruitPrice(key)
+						end
+						upsertInvItem(inv, key, math.max(qty, 1), id.Type or "Item", mas, itemPrice)
+						-- Hỗ trợ map tên ngắn cho Trái ác quỷ (vd "Rocket-Rocket" -> "Rocket Fruit") và nạp State.OwnedFruits
 						if id.Type == "PhysicalMoveset" then
 							local short = tostring(key):gsub("%-.*", "")
 							if short ~= "" then
-								upsertInvItem(inv, short .. " Fruit", math.max(qty, 1), "Blox Fruit", mas, 0)
+								upsertInvItem(inv, short .. " Fruit", math.max(qty, 1), "Blox Fruit", mas, itemPrice)
 							end
+							addOwnedFruit(key, math.max(qty, 1), itemPrice)
 						end
 					end
 				end
@@ -947,21 +1024,21 @@ function State.RefreshInventory()
 		for _, f in pairs(fruitsResp) do
 			if type(f) == "table" and f.Name then
 				local fName = tostring(f.Name)
-				local price = tonumber(f.Price) or 0
+				local price = tonumber(f.Price) or getFruitPrice(fName)
 				local count = tonumber(f.Count) or 1
 				upsertInvItem(inv, fName, count, "Blox Fruit", 0, price)
 				local short = fName:gsub("%-.*", "")
 				upsertInvItem(inv, short .. " Fruit", count, "Blox Fruit", 0, price)
-				table.insert(ownedFruits, { Name = fName, Short = short, Count = count, Price = price })
+				addOwnedFruit(fName, count, price)
 			end
 		end
 	end
 
-	-- Nguồn 4: Công cụ trực tiếp trên Character & Backpack
+	-- Nguồn 4: Công cụ trực tiếp trên Character & Backpack (lọc bỏ ConsoleTool giả)
 	for _, container in ipairs({ LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }) do
 		if container then
 			for _, tool in ipairs(container:GetChildren()) do
-				if tool:IsA("Tool") then
+				if tool:IsA("Tool") and not tool:GetAttribute("ConsoleTool") and not (tool.Name == "Tool" and tool.ToolTip == "") then
 					local lvObj = tool:FindFirstChild("Level")
 					local mas = (lvObj and tonumber(lvObj.Value)) or 0
 					local tType = (tool.ToolTip ~= "" and tool.ToolTip) or "Tool"
@@ -1035,6 +1112,20 @@ function State.GetMastery(name)
 		return item.Mastery
 	end
 	return tonumber(State.Melees[name]) or 0
+end
+
+function State.PickTrevorFruit()
+	local best = nil
+	for _, f in ipairs(State.OwnedFruits or {}) do
+		local price = tonumber(f.Price) or 0
+		local norm = normalizeKey(f.Name)
+		if price >= 1000000 and price < 2000000 and not ProtectedTrevorFruits[norm] then
+			if not best or price < best.Price then
+				best = f
+			end
+		end
+	end
+	return best
 end
 
 -- ============================================================================
@@ -2350,7 +2441,7 @@ Core.TrackConn(RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local snapDist = math.min(Move.StopDist or 6, 1.25)
-	local configuredSpeed = math.clamp(tonumber(Config.TweenSpeed) or 200, 80, 295)
+	local configuredSpeed = math.clamp(tonumber(Config.TweenSpeed) or 200, 80, 250)
 	local baseSpeed = (now < Move.ThrottleUntil) and math.min(configuredSpeed, 190) or configuredSpeed
 	local speed = (dist < 22) and math.clamp(dist * 6, 40, baseSpeed) or baseSpeed
 	-- Ở FPS thấp chủ đích (vd FPS Limit = 5) giữ dt tối đa 0.25s để vẫn giữ đúng tốc độ bay 200 studs/s
@@ -2396,8 +2487,8 @@ local SeaPortals = {
 		Vector3.new(3864.679932, 6.740000, -1926.209961),   -- Whirlpool Outside
 	},
 	[2] = {
-		Vector3.new(-288.462463, 306.130615, 597.998840),   -- Swan Room / Mansion
-		Vector3.new(2284.912109, 15.152046, 905.482910),    -- Mansion Out
+		Vector3.new(-390.000000, 332.000000, 673.000000),   -- Swan Mansion
+		Vector3.new(2284.912109, 15.152046, 905.482910),    -- Swan Room Inside
 		Vector3.new(923.212524, 126.976006, 32852.832031),  -- Cursed Ship Inside
 		Vector3.new(-6508.558105, 89.034996, -132.839539),  -- Cursed Ship Outside
 	},
@@ -2485,6 +2576,15 @@ local function resolvePortalRoute(hrp, destPos)
 		if destInShip ~= meInShip and (now - Move.LastPortalTry >= 3.5) then
 			local targetPortal = destInShip and Vector3.new(923.212524, 126.976006, 32852.832031) or Vector3.new(-6508.558105, 89.034996, -132.839539)
 			invokePortalAsync(targetPortal, myPos)
+		elseif not destInShip and not meInShip and (now - Move.LastPortalTry >= 3.5) then
+			local swanRoomPos = Vector3.new(2284.912109, 15.152046, 905.482910)
+			local destInSwanRoom = math.abs(destPos.Y - 15) < 90 and (destPos - swanRoomPos).Magnitude < 320
+			local meInSwanRoom = math.abs(myPos.Y - 15) < 90 and (myPos - swanRoomPos).Magnitude < 320
+			if destInSwanRoom and not meInSwanRoom then
+				invokePortalAsync(swanRoomPos, myPos)
+			elseif meInSwanRoom and not destInSwanRoom then
+				invokePortalAsync(Vector3.new(-288.462463, 306.130615, 597.998840), myPos)
+			end
 		end
 	elseif sea == 3 and (destPos - myPos).Magnitude >= 2200 and (now - Move.LastPortalTry >= 5.0) then
 		local bestPortal, bestDist = nil, (destPos - myPos).Magnitude - 1000
@@ -2681,6 +2781,14 @@ function Combat.EnsureBlackLegBuff(tool)
 	return true
 end
 
+local function isRealTool(tool)
+	return tool ~= nil
+		and tool:IsA("Tool")
+		and tool:GetAttribute("ConsoleTool") ~= true
+		and tool:GetAttribute("OriginalName") == nil
+		and not (tool.Name == "Tool" and tool.ToolTip == "")
+end
+
 function Combat.EquipWeapon(preferType, exactName)
 	local char, _, hum = Move.GetCharParts()
 	local bp = LocalPlayer:FindFirstChild("Backpack")
@@ -2688,11 +2796,11 @@ function Combat.EquipWeapon(preferType, exactName)
 
 	local equipped = char:FindFirstChildOfClass("Tool")
 	if exactName then
-		if equipped and string.lower(equipped.Name) == string.lower(exactName) then
+		if isRealTool(equipped) and string.lower(equipped.Name) == string.lower(exactName) then
 			return equipped
 		end
 		for _, tool in ipairs(bp:GetChildren()) do
-			if tool:IsA("Tool") and string.lower(tool.Name) == string.lower(exactName) then
+			if isRealTool(tool) and string.lower(tool.Name) == string.lower(exactName) then
 				pcall(function() hum:EquipTool(tool) end)
 				return tool
 			end
@@ -2700,28 +2808,28 @@ function Combat.EquipWeapon(preferType, exactName)
 	end
 
 	local targetTip = preferType or "Melee"
-	if equipped and equipped.ToolTip == targetTip then
+	if isRealTool(equipped) and equipped.ToolTip == targetTip then
 		return equipped
 	end
 
 	for _, tool in ipairs(bp:GetChildren()) do
-		if tool:IsA("Tool") and tool.ToolTip == targetTip then
+		if isRealTool(tool) and tool.ToolTip == targetTip then
 			pcall(function() hum:EquipTool(tool) end)
 			return tool
 		end
 	end
 
-	-- Dự phòng: chọn bất kỳ vũ khí đánh gần nào (Melee / Sword / Blox Fruit)
+	-- Dự phòng: chọn bất kỳ vũ khí đánh gần nào (Melee / Sword)
 	for _, tip in ipairs({ "Melee", "Sword" }) do
-		if equipped and equipped.ToolTip == tip then return equipped end
+		if isRealTool(equipped) and equipped.ToolTip == tip then return equipped end
 		for _, tool in ipairs(bp:GetChildren()) do
-			if tool:IsA("Tool") and tool.ToolTip == tip then
+			if isRealTool(tool) and tool.ToolTip == tip then
 				pcall(function() hum:EquipTool(tool) end)
 				return tool
 			end
 		end
 	end
-	return equipped
+	return isRealTool(equipped) and equipped or nil
 end
 
 -- ============================================================================
@@ -2738,12 +2846,20 @@ function Combat.NormalizeName(rawName)
 	return string.lower(s)
 end
 
+local function getModelRoot(model)
+	if not model or not model:IsA("Model") then return nil end
+	return model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("ModelHitbox")
+		or model.PrimaryPart
+		or model:FindFirstChildWhichIsA("BasePart")
+end
+
 local function isRawAlive(model)
 	if not model or not model:IsA("Model") or not model:IsDescendantOf(workspace) then
 		return false
 	end
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	local hrp = model:FindFirstChild("HumanoidRootPart")
+	local hrp = getModelRoot(model)
 	return hum ~= nil and hum.Health > 0 and hrp ~= nil
 end
 
@@ -2760,10 +2876,12 @@ end
 
 function Combat.GetEnemyPool()
 	local pool = {}
-	local folder = workspace:FindFirstChild("Enemies")
-	if folder then
-		for _, m in ipairs(folder:GetChildren()) do
-			if m:IsA("Model") then table.insert(pool, m) end
+	for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, m in ipairs(folder:GetChildren()) do
+				if m:IsA("Model") then table.insert(pool, m) end
+			end
 		end
 	end
 	return pool
@@ -2784,7 +2902,7 @@ function Combat.FindNearestEnemy(targetNames)
 	local fallback, fallbackDist = nil, math.huge
 	for _, model in ipairs(Combat.GetEnemyPool()) do
 		if nameSet[Combat.NormalizeName(model.Name)] and isRawAlive(model) then
-			local hrp = model:FindFirstChild("HumanoidRootPart")
+			local hrp = getModelRoot(model)
 			local d = (hrp.Position - myHrp.Position).Magnitude
 			if Combat.IsAlive(model) then
 				if d < bestDist then
@@ -2817,8 +2935,15 @@ function Combat.IsBossAlive(bossName)
 	return false
 end
 
+local lastSimRadiusTick = 0
 local function maintainSimRadius()
+	local now = os.clock()
+	if (now - lastSimRadiusTick) < 2.0 then return end
+	lastSimRadiusTick = now
 	pcall(function()
+		if type(setscriptable) == "function" then
+			setscriptable(LocalPlayer, "SimulationRadius", true)
+		end
 		if type(sethiddenproperty) == "function" then
 			sethiddenproperty(LocalPlayer, "SimulationRadius", math.huge)
 		elseif type(setsimulationradius) == "function" then
@@ -2856,8 +2981,11 @@ function Combat.BringSameType(anchorTarget)
 	if not Config.BringMob or not anchorTarget or not Combat.IsAlive(anchorTarget) then
 		return
 	end
-	-- Không bring Boss (dễ lỗi vị trí hoặc boss nặng)
-	if anchorTarget:GetAttribute("IsBoss") or string.find(anchorTarget.Name, "Boss") then
+	local sbFolder = workspace:FindFirstChild("SeaBeasts")
+	if anchorTarget:GetAttribute("IsBoss")
+		or string.find(anchorTarget.Name, "Boss")
+		or anchorTarget.Name == "Core"
+		or (sbFolder and anchorTarget.Parent == sbFolder) then
 		return
 	end
 
@@ -2872,55 +3000,94 @@ function Combat.BringSameType(anchorTarget)
 
 	local normType = Combat.NormalizeName(anchorTarget.Name)
 	local targetPos = Combat.LockedBringCFrame.Position
-	local grabbed = 0
+	local maxDist = Config.BringRadius or 320
+	local candidates = {}
 
 	for _, model in ipairs(Combat.GetEnemyPool()) do
-		if grabbed >= (Config.MaxBringCount or 6) then break end
 		if Combat.NormalizeName(model.Name) == normType and Combat.IsAlive(model) then
 			local hrp = model:FindFirstChild("HumanoidRootPart")
-			local hum = model:FindFirstChildOfClass("Humanoid")
-			if hrp and (hrp.Position - targetPos).Magnitude <= (Config.BringRadius or 320) then
-				grabbed += 1
-				pcall(function()
-					if not model:GetAttribute("KaitunNoCol") then
-						model:SetAttribute("KaitunNoCol", true)
-						for _, p in ipairs(model:GetDescendants()) do
-							if p:IsA("BasePart") then p.CanCollide = false end
+			if hrp then
+				local dist = (hrp.Position - targetPos).Magnitude
+				if dist <= maxDist then
+					local ownedByMe = true
+					if type(isnetworkowner) == "function" then
+						local okNet, resNet = pcall(isnetworkowner, hrp)
+						if okNet and resNet == false then
+							for _, plr in ipairs(Players:GetPlayers()) do
+								local pHrp = plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+								if pHrp and (pHrp.Position - hrp.Position).Magnitude <= 42 then
+									ownedByMe = false
+									break
+								end
+							end
 						end
 					end
-					if hum then
-						hum.WalkSpeed = 0
-						hum.JumpPower = 0
-						hum.AutoRotate = false
+					if ownedByMe then
+						table.insert(candidates, { Model = model, Hrp = hrp, Hum = model:FindFirstChildOfClass("Humanoid"), Dist = dist })
 					end
-					local bp = hrp:FindFirstChild("KaitunBringBP")
-					if not bp then
-						bp = Instance.new("BodyPosition")
-						bp.Name = "KaitunBringBP"
-						bp.MaxForce = Vector3.new(1e6, 1e6, 1e6)
-						bp.P = 50000
-						bp.D = 1000
-						bp.Parent = hrp
-					end
-					bp.Position = targetPos
-					hrp.AssemblyLinearVelocity = Vector3.zero
-					if (hrp.Position - targetPos).Magnitude > 6 then
-						hrp.CFrame = Combat.LockedBringCFrame
-					end
-				end)
+				end
 			end
 		end
 	end
+
+	table.sort(candidates, function(a, b) return a.Dist < b.Dist end)
+	local limit = math.min(#candidates, Config.MaxBringCount or 6)
+	for i = 1, limit do
+		local c = candidates[i]
+		pcall(function()
+			if not c.Model:GetAttribute("KaitunNoCol") then
+				c.Model:SetAttribute("KaitunNoCol", true)
+				for _, p in ipairs(c.Model:GetDescendants()) do
+					if p:IsA("BasePart") then p.CanCollide = false end
+				end
+			end
+			if c.Hum then
+				c.Hum.WalkSpeed = 0
+				c.Hum.JumpPower = 0
+				c.Hum.AutoRotate = false
+			end
+			local bp = c.Hrp:FindFirstChild("KaitunBringBP")
+			if not bp then
+				bp = Instance.new("BodyPosition")
+				bp.Name = "KaitunBringBP"
+				bp.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+				bp.P = 50000
+				bp.D = 1000
+				bp.Parent = c.Hrp
+			end
+			bp.Position = targetPos
+			c.Hrp.AssemblyLinearVelocity = Vector3.zero
+			if (c.Hrp.Position - targetPos).Magnitude > 6 then
+				c.Hrp.CFrame = Combat.LockedBringCFrame
+			end
+		end)
+	end
 end
 
--- Lấy hệ thống Fast Attack của game hiện tại (SendHitsToServer + RegisterAttack)
+-- Lấy hệ thống Fast Attack của game hiện tại (SendHitsToServer + RegisterAttack + fallback Id mã hóa)
 local RegisterAttackRE, RegisterHitRE, CombatFlags, CombatGlobal
 local function resolveCombatNet()
-	if RegisterAttackRE then return true end
+	if RegisterAttackRE and RegisterAttackRE.Parent then return true end
+	RegisterAttackRE, RegisterHitRE = nil, nil
 	local ok = pcall(function()
-		local netMod = require(ReplicatedStorage.Modules.Net)
-		RegisterAttackRE = netMod:RemoteEvent("RegisterAttack", true)
-		RegisterHitRE = netMod:RemoteEvent("RegisterHit", true)
+		local netFolder = ReplicatedStorage.Modules.Net
+		local netMod = require(netFolder)
+		RegisterAttackRE = netMod:RemoteEvent("RegisterAttack", true) or netFolder:FindFirstChild("RE/RegisterAttack")
+		RegisterHitRE = netMod:RemoteEvent("RegisterHit", true) or netFolder:FindFirstChild("RE/RegisterHit")
+		if not RegisterAttackRE or not RegisterHitRE then
+			for _, child in ipairs(netFolder:GetChildren()) do
+				if child:IsA("RemoteEvent") then
+					local idAttr = child:GetAttribute("Id")
+					if idAttr or string.find(child.Name, "RegisterAttack", 1, true) then
+						if string.find(child.Name, "Attack", 1, true) and not RegisterAttackRE then
+							RegisterAttackRE = child
+						elseif string.find(child.Name, "Hit", 1, true) and not RegisterHitRE then
+							RegisterHitRE = child
+						end
+					end
+				end
+			end
+		end
 		CombatFlags = require(ReplicatedStorage.Modules.Flags)
 		CombatGlobal = require(ReplicatedStorage.Global)
 	end)
@@ -2930,7 +3097,7 @@ end
 local getIdentity = getthreadidentity or getidentity
 local setIdentity = setthreadidentity or setidentity
 
-local HitboxLimbs = { "Head", "UpperTorso", "RightUpperArm", "LeftUpperArm", "HumanoidRootPart" }
+local HitboxLimbs = { "ModelHitbox", "Head", "UpperTorso", "RightUpperArm", "LeftUpperArm", "HumanoidRootPart" }
 local function pickBestHitPart(model, fromPos, maxDist)
 	local bestPart, bestDist = nil, math.huge
 	for _, partName in ipairs(HitboxLimbs) do
@@ -2943,8 +3110,16 @@ local function pickBestHitPart(model, fromPos, maxDist)
 			end
 		end
 	end
+	if not bestPart then
+		local root = getModelRoot(model)
+		if root and (root.Position - fromPos).Magnitude <= maxDist then
+			bestPart = root
+		end
+	end
 	return bestPart
 end
+
+Combat.ComboIndex = Combat.ComboIndex or 0
 
 function Combat.AttackNearby(primaryTarget)
 	local now = os.clock()
@@ -2957,37 +3132,34 @@ function Combat.AttackNearby(primaryTarget)
 		myHum.Sit = false
 	end
 
-	local stun = char:FindFirstChild("Stun")
-	if stun and stun:IsA("ValueBase") and (tonumber(stun.Value) or 0) > 0 then
-		return
-	end
-
 	local tool = char:FindFirstChildOfClass("Tool")
-	if (not tool or tool:GetAttribute("OriginalName") ~= nil) and (now - Combat.LastEquipTry) >= 0.25 then
+	if not isRealTool(tool) and (now - Combat.LastEquipTry) >= 0.25 then
 		Combat.LastEquipTry = now
 		Combat.EquipWeapon(Combat.LastWeaponType or "Melee", Combat.LastExactWeapon)
 		tool = char:FindFirstChildOfClass("Tool")
 	end
-	if not tool or tool:GetAttribute("OriginalName") ~= nil then return end
+	if not isRealTool(tool) then return end
 
 	if not resolveCombatNet() then return end
 
 	local attackRange = 72
 	local hits = {}
 	if primaryTarget and Combat.IsAlive(primaryTarget) then
-		local pPart = pickBestHitPart(primaryTarget, myHrp.Position, attackRange + 6)
+		local pPart = pickBestHitPart(primaryTarget, myHrp.Position, attackRange + 8)
 		if pPart then
 			table.insert(hits, { primaryTarget, pPart })
 		end
 	end
 
-	local enemies = workspace:FindFirstChild("Enemies")
-	if enemies then
-		for _, m in ipairs(enemies:GetChildren()) do
-			if m ~= char and m ~= primaryTarget and m:IsA("Model") and Combat.IsAlive(m) then
-				local part = pickBestHitPart(m, myHrp.Position, attackRange)
-				if part then
-					table.insert(hits, { m, part })
+	for _, folderName in ipairs({ "Enemies", "SeaBeasts" }) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, m in ipairs(folder:GetChildren()) do
+				if m ~= char and m ~= primaryTarget and m:IsA("Model") and Combat.IsAlive(m) then
+					local part = pickBestHitPart(m, myHrp.Position, attackRange)
+					if part then
+						table.insert(hits, { m, part })
+					end
 				end
 			end
 		end
@@ -2996,8 +3168,21 @@ function Combat.AttackNearby(primaryTarget)
 	local primaryEntry = table.remove(hits, 1)
 	if not primaryEntry then return end
 	Combat.LastAttackTime = now
+	Combat.ComboIndex = (Combat.ComboIndex % 4) + 1
 
 	local primaryPart = primaryEntry[2]
+	if tool.ToolTip == "Blox Fruit" then
+		local lcr = tool:FindFirstChild("LeftClickRemote")
+		if lcr and lcr:IsA("RemoteEvent") then
+			pcall(function()
+				local dir = (primaryPart.Position - myHrp.Position)
+				local unitDir = dir.Magnitude > 0.01 and dir.Unit or Vector3.new(0, 0, -1)
+				lcr:FireServer(unitDir, Combat.ComboIndex)
+			end)
+			return
+		end
+	end
+
 	if CombatFlags and CombatFlags.COMBAT_REMOTE_THREAD and CombatGlobal and type(CombatGlobal.SendHitsToServer) == "function" then
 		local prevId
 		if getIdentity and setIdentity then
@@ -3017,7 +3202,7 @@ function Combat.AttackNearby(primaryTarget)
 	elseif RegisterHitRE then
 		pcall(function()
 			RegisterAttackRE:FireServer(0)
-			RegisterHitRE:FireServer(primaryPart, hits)
+			RegisterHitRE:FireServer(primaryPart, hits, nil, nil, Combat.ComboIndex)
 		end)
 	end
 end
@@ -3051,12 +3236,14 @@ function Combat.EngageModel(targetModel, weaponType, exactWeaponName, isBoss)
 	Combat.PrimaryTargetName = targetModel.Name
 
 	local tHum = targetModel:FindFirstChildOfClass("Humanoid")
-	local tHrp = targetModel:FindFirstChild("HumanoidRootPart")
+	local tHrp = getModelRoot(targetModel)
 	if not tHum or not tHrp then return false end
-	local treatAsBoss = isBoss or targetModel:GetAttribute("IsBoss") or (string.find(targetModel.Name, "Boss") ~= nil)
-	local hoverOffset = treatAsBoss
-		and math.clamp(tonumber(Config.BossHeightOffset) or 42, 15, 58)
-		or math.clamp(tonumber(Config.HeightOffset) or 32, 15, 52)
+	local treatAsBoss = isBoss or targetModel:GetAttribute("IsBoss") or (string.find(targetModel.Name, "Boss") ~= nil) or (targetModel.Name == "Core")
+	local hoverOffset = (targetModel.Name == "Core")
+		and 18
+		or (treatAsBoss
+			and math.clamp(tonumber(Config.BossHeightOffset) or 42, 15, 58)
+			or math.clamp(tonumber(Config.HeightOffset) or 32, 15, 52))
 
 	-- Chống quái ảo: nếu đứng trên đầu quái đánh mà máu không tụt tý nào thì tạm bỏ qua
 	local now = os.clock()
@@ -3076,7 +3263,7 @@ function Combat.EngageModel(targetModel, weaponType, exactWeaponName, isBoss)
 		if myHrp and (myHrp.Position - tHrp.Position).Magnitude <= hoverRange then
 			Combat.UnscathedSec += (now - Combat.LastHealthTick)
 			local timeoutSec = treatAsBoss and 20.0 or 7.0
-			if Combat.UnscathedSec >= timeoutSec and tHum.Health >= tHum.MaxHealth then
+			if Combat.UnscathedSec >= timeoutSec then
 				Core.Log("WARN", "Combat", "Bỏ qua mục tiêu kẹt đồng bộ: " .. targetModel.Name)
 				Combat.BlacklistedModels[targetModel] = os.clock() + 12
 				Combat.ReleaseMob(targetModel)
@@ -3534,13 +3721,13 @@ local Raid = {
 -- 1. CẤU HÌNH CHUỖI VÕ (GODHUMAN) & KIỂM TRA SỞ HỮU / MASTERY
 -- ============================================================================
 local MeleeChain = {
-	{ Name = "Black Leg",       Remote = "BuyBlackLeg",       Beli = 150000,  Frags = 0,    Seas = { 1, 2, 3 }, TargetMas = 400, Tier = 1, NpcName = "Dark Step Teacher",  FallbackPos = Vector3.new(-985, 14, 3982) },
-	{ Name = "Electro",         Remote = "BuyElectro",        Beli = 500000,  Frags = 0,    Seas = { 1, 2, 3 }, TargetMas = 400, Tier = 1, NpcName = "Mad Scientist",      FallbackPos = Vector3.new(-4608, 873, -1668) },
-	{ Name = "Fishman Karate",  Remote = "BuyFishmanKarate",  Beli = 750000,  Frags = 0,    Seas = { 1, 2, 3 }, TargetMas = 400, Tier = 1, NpcName = "Water Kung-fu Teacher", FallbackPos = Vector3.new(61583, 19, 989) },
-	{ Name = "Dragon Claw",     Remote = nil,                 Beli = 0,       Frags = 1500, Seas = { 2, 3 },    TargetMas = 400, Tier = 1, NpcName = "Sabi",               FallbackPos = Vector3.new(697, 294, -679) },
-	{ Name = "Superhuman",      Remote = "BuySuperhuman",     Beli = 3000000, Frags = 0,    Seas = { 2, 3 },    TargetMas = 400, Tier = 2, NpcName = "Martial Arts Master",FallbackPos = Vector3.new(-4980, 297, -3200), Req = { ["Black Leg"] = 300, ["Electro"] = 300, ["Fishman Karate"] = 300, ["Dragon Claw"] = 300 } },
-	{ Name = "Death Step",      Remote = "BuyDeathStep",      Beli = 2500000, Frags = 5000, Seas = { 2, 3 },    TargetMas = 400, Tier = 2, NpcName = "Phoeyu, the Reformed", FallbackPos = Vector3.new(6356, 296, -6763), Req = { ["Black Leg"] = 400 } },
-	{ Name = "Sharkman Karate", Remote = "BuySharkmanKarate", Beli = 2500000, Frags = 5000, Seas = { 2, 3 },    TargetMas = 400, Tier = 2, NpcName = "Sharkman Teacher",   FallbackPos = Vector3.new(-2604, 239, -10815), Req = { ["Fishman Karate"] = 400 } },
+	{ Name = "Black Leg",       Remote = "BuyBlackLeg",       Beli = 150000,  Frags = 0,    Seas = { 1, 2, 3 }, TargetMas = 400, Tier = 1, NpcName = "Dark Step Teacher",    FallbackPos = { [1] = Vector3.new(-988, 13, 3996), [2] = Vector3.new(-4752.4, 33.9, -4848.0), [3] = Vector3.new(-5043.64, 371.35, -3183.40) } },
+	{ Name = "Electro",         Remote = "BuyElectro",        Beli = 500000,  Frags = 0,    Seas = { 1, 2, 3 }, TargetMas = 400, Tier = 1, NpcName = "Mad Scientist",        FallbackPos = { [1] = Vector3.new(-5382.27, 14.15, -2150.34), [2] = Vector3.new(-4866.2, 33.9, -4767.1), [3] = Vector3.new(-4993.20, 314.56, -3198.06) } },
+	{ Name = "Fishman Karate",  Remote = "BuyFishmanKarate",  Beli = 750000,  Frags = 0,    Seas = { 1, 2, 3 }, TargetMas = 400, Tier = 1, NpcName = "Water Kung-fu Teacher", FallbackPos = { [1] = Vector3.new(61583, 19, 989), [2] = Vector3.new(-4957.7, 35.9, -4665.6), [3] = Vector3.new(-5017.39, 371.35, -3187.53) } },
+	{ Name = "Dragon Claw",     Remote = nil,                 Beli = 0,       Frags = 1500, Seas = { 2, 3 },    TargetMas = 400, Tier = 1, NpcName = "Sabi",                 FallbackPos = { [2] = Vector3.new(699.0, 185.7, 654.9), [3] = Vector3.new(-4980, 297, -3200) } },
+	{ Name = "Superhuman",      Remote = "BuySuperhuman",     Beli = 3000000, Frags = 0,    Seas = { 2, 3 },    TargetMas = 400, Tier = 2, NpcName = "Martial Arts Master",  FallbackPos = { [2] = Vector3.new(1377.1, 246.5, -5190.0), [3] = Vector3.new(-4997.53, 371.35, -3197.46) }, Req = { ["Black Leg"] = 300, ["Electro"] = 300, ["Fishman Karate"] = 300, ["Dragon Claw"] = 300 } },
+	{ Name = "Death Step",      Remote = "BuyDeathStep",      Beli = 2500000, Frags = 5000, Seas = { 2, 3 },    TargetMas = 400, Tier = 2, NpcName = "Phoeyu, the Reformed", FallbackPos = { [2] = Vector3.new(6356.5, 296.1, -6762.8), [3] = Vector3.new(-4997.64, 314.56, -3220.37) }, Req = { ["Black Leg"] = 400 } },
+	{ Name = "Sharkman Karate", Remote = "BuySharkmanKarate", Beli = 2500000, Frags = 5000, Seas = { 2, 3 },    TargetMas = 400, Tier = 2, NpcName = "Sharkman Teacher",     FallbackPos = { [2] = Vector3.new(-2599.6, 238.2, -10316.0), [3] = Vector3.new(-4970.48, 314.56, -3225.04) }, Req = { ["Fishman Karate"] = 400 } },
 	{ Name = "Electric Claw",   Remote = "BuyElectricClaw",   Beli = 2500000, Frags = 5000, Seas = { 3 },       TargetMas = 400, Tier = 2, NpcName = "Previous Hero",      FallbackPos = Vector3.new(-10371, 331, -10131), Req = { ["Electro"] = 400 } },
 	{ Name = "Dragon Talon",    Remote = "BuyDragonTalon",    Beli = 3000000, Frags = 5000, Seas = { 3 },       TargetMas = 400, Tier = 2, NpcName = "Uzoth",              FallbackPos = Vector3.new(5661, 1210, 863), Req = { ["Dragon Claw"] = 400 } },
 	{ Name = "Godhuman",        Remote = "BuyGodhuman",       Beli = 5000000, Frags = 5000, Seas = { 3 },       TargetMas = 350, Tier = 3, NpcName = "Ancient Monk",       FallbackPos = Vector3.new(-13776, 334, -9884), Req = { ["Superhuman"] = 400, ["Death Step"] = 400, ["Sharkman Karate"] = 400, ["Electric Claw"] = 400, ["Dragon Talon"] = 400 } },
@@ -3569,7 +3756,25 @@ local function findNpcPosition(npcName, fallbackPos)
 			end
 		end
 	end
+	if type(fallbackPos) == "table" then
+		return fallbackPos[State.PlayerData.Sea] or fallbackPos[1] or fallbackPos[2] or fallbackPos[3]
+	end
 	return fallbackPos
+end
+
+local function hasMeleeTool(styleName)
+	local target = string.lower(tostring(styleName or ""))
+	if target == "" then return false end
+	for _, cont in ipairs({ LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }) do
+		if cont then
+			for _, t in ipairs(cont:GetChildren()) do
+				if t:IsA("Tool") and string.lower(t.Name) == target then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 function Progress.RefreshMeleeOwnership(force)
@@ -3580,17 +3785,20 @@ function Progress.RefreshMeleeOwnership(force)
 	Progress.LastMeleeScan = now
 
 	for _, def in ipairs(MeleeChain) do
-		if State.HasItem(def.Name) or State.GetMastery(def.Name) > 0 then
+		if State.HasItem(def.Name) or State.GetMastery(def.Name) > 0 or hasMeleeTool(def.Name) then
 			Progress.MeleeOwned[def.Name] = true
 		elseif not Progress.MeleeOwned[def.Name] then
 			local ok, res
 			if def.Remote then
 				ok, res = Core.InvokeCommF(def.Remote, true)
+				if ok and res == 1 then
+					Progress.MeleeOwned[def.Name] = true
+				end
 			else
 				ok, res = Core.InvokeCommF("BlackbeardReward", "DragonClaw", "1")
-			end
-			if ok and (res == 1 or res == 2) then
-				Progress.MeleeOwned[def.Name] = true
+				if ok and (res == 1 or res == true) then
+					Progress.MeleeOwned[def.Name] = true
+				end
 			end
 		end
 	end
@@ -3655,16 +3863,28 @@ function Progress.GetReservedBeli()
 	return reserved
 end
 
+local function verifyStyleOwned(def)
+	if hasMeleeTool(def.Name) or State.HasItem(def.Name) then
+		return true
+	end
+	if def.Remote then
+		local ok, res = Core.InvokeCommF(def.Remote, true)
+		return ok and res == 1
+	end
+	local okD, resD = Core.InvokeCommF("BlackbeardReward", "DragonClaw", "1")
+	return okD and (resD == 1 or resD == true)
+end
+
 local function invokeBuyStyle(def)
 	if def.Name == "Dragon Claw" then
 		Core.InvokeCommF("BlackbeardReward", "DragonClaw", "1")
-		local ok, res = Core.InvokeCommF("BlackbeardReward", "DragonClaw", "2")
-		return ok and (res == 1 or res == 2)
+		Core.InvokeCommF("BlackbeardReward", "DragonClaw", "2")
+		return verifyStyleOwned(def)
 	end
 	if def.Remote then
 		Core.InvokeCommF(def.Remote, true)
-		local ok, res = Core.InvokeCommF(def.Remote)
-		return ok and (res == 1 or res == 2 or res == true)
+		Core.InvokeCommF(def.Remote)
+		return verifyStyleOwned(def)
 	end
 	return false
 end
@@ -3719,8 +3939,16 @@ local function canAttemptNpcQuestOrVisit(def, hasUnfinishedV1)
 			return false
 		end
 	elseif def.Name == "Death Step" then
-		local okLib, opened = Core.InvokeCommF("OpenLibrary")
-		if not (okLib and opened == true) then return false end
+		local map = workspace:FindFirstChild("Map")
+		local iceCastle = map and map:FindFirstChild("IceCastle")
+		local hall = iceCastle and iceCastle:FindFirstChild("Hall")
+		local libDoor = hall and hall:FindFirstChild("LibraryDoor")
+		local phoeyuDoor = libDoor and libDoor:FindFirstChild("PhoeyuDoor")
+		local doorOpened = phoeyuDoor and phoeyuDoor:IsA("BasePart") and phoeyuDoor.CanCollide == false
+		if not doorOpened then
+			local okLib, opened = Core.InvokeCommF("OpenLibrary")
+			if not (okLib and opened == true) then return false end
+		end
 	elseif def.Name == "Sharkman Karate" then
 		local okCheck, chk = Core.InvokeCommF("BuySharkmanKarate", true)
 		if not okCheck or type(chk) == "string" then return false end
@@ -3767,7 +3995,7 @@ function Progress.MeleeBuyStep()
 					end
 				end
 
-				if bought or State.HasItem(def.Name) then
+				if bought or State.HasItem(def.Name) or hasMeleeTool(def.Name) then
 					Progress.MeleeOwned[def.Name] = true
 					Core.Log("INFO", "Melee", "Đã mua từ xa / sở hữu võ: " .. def.Name)
 					local _, desiredName = Progress.GetDesiredWeapon()
@@ -4255,17 +4483,49 @@ local function getCurrentRaidIsland()
 	local _, myHrp = Move.GetCharParts()
 	if not locs or not myHrp then return nil end
 
-	for i = 5, 1, -1 do
+	local islands = {}
+	for i = 1, 5 do
 		local name = "Island " .. tostring(i)
 		for _, child in ipairs(locs:GetChildren()) do
 			if child.Name == name and child:IsA("BasePart") then
 				if (child.Position - myHrp.Position).Magnitude <= 3500 then
-					return child, i
+					islands[i] = child
+				end
+				break
+			end
+		end
+	end
+
+	-- Ưu tiên theo thứ tự đảo 1 -> 5 nào đang có quái còn sống (tránh nhảy nhầm sang Island 5 từ lúc đầu)
+	local pool = Combat.GetEnemyPool()
+	for i = 1, 5 do
+		local isl = islands[i]
+		if isl then
+			for _, m in ipairs(pool) do
+				if Combat.IsAlive(m) then
+					local mHrp = m:FindFirstChild("HumanoidRootPart")
+					if mHrp and (mHrp.Position - isl.Position).Magnitude <= 550 then
+						return isl, i
+					end
 				end
 			end
 		end
 	end
-	return nil
+
+	-- Chưa thấy quái spawn -> bám đảo gần nhất (hoặc đảo kế tiếp gần đó)
+	local nearestPart, nearestIdx, nearestDist = nil, nil, math.huge
+	for i = 1, 5 do
+		local isl = islands[i]
+		if isl then
+			local d = (isl.Position - myHrp.Position).Magnitude
+			if d < nearestDist then
+				nearestDist = d
+				nearestPart = isl
+				nearestIdx = i
+			end
+		end
+	end
+	return nearestPart, nearestIdx
 end
 
 function Raid.Step()
@@ -5099,20 +5359,37 @@ local function stepBartilo(wType, wName)
 			Vector3.new(-1819, 15, 1718), Vector3.new(-1814, 15, 1725),
 		}
 		local _, myHrp = Move.GetCharParts()
-		for i = 1, 8 do
-			local pPart = plates and plates:FindFirstChild("Plate" .. i)
-			local pos = (pPart and pPart:IsA("BasePart") and pPart.Position) or fallbacks[i]
-			if myHrp then
-				myHrp.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
-				if pPart and pPart:IsA("BasePart") and type(firetouchinterest) == "function" then
-					pcall(function()
-						firetouchinterest(myHrp, pPart, 0)
-						task.wait(0.05)
-						firetouchinterest(myHrp, pPart, 1)
-					end)
+		Move.CancelTween()
+		Move.Hovering = false
+		if plates and myHrp then
+			local sandTargets = {}
+			for _, p in ipairs(plates:GetChildren()) do
+				if p:IsA("BasePart") and p.BrickColor == BrickColor.new("Sand yellow") then
+					table.insert(sandTargets, p)
 				end
 			end
-			task.wait(0.12)
+			if #sandTargets > 0 then
+				for _, pPart in ipairs(sandTargets) do
+					myHrp.CFrame = CFrame.new(pPart.Position + Vector3.new(0, 2.5, 0))
+					fireTouchPartPair(myHrp, pPart)
+					task.wait(0.14)
+				end
+			else
+				for i = 1, 8 do
+					local pPart = plates:FindFirstChild("Plate" .. i)
+					local pos = (pPart and pPart:IsA("BasePart") and pPart.Position) or fallbacks[i]
+					myHrp.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
+					if pPart and pPart:IsA("BasePart") then
+						fireTouchPartPair(myHrp, pPart)
+					end
+					task.wait(0.14)
+				end
+			end
+		elseif myHrp then
+			for i = 1, 8 do
+				myHrp.CFrame = CFrame.new(fallbacks[i] + Vector3.new(0, 2.5, 0))
+				task.wait(0.14)
+			end
 		end
 		Core.InvokeCommF("BartiloQuestProgress", "DidPlates")
 		Core.InvokeCommF("BartiloQuestProgress", "Bartilo")
@@ -5124,40 +5401,37 @@ end
 
 local function stepTrevorGift()
 	local pd = State.PlayerData
-	if pd.Sea ~= 2 or pd.Level < 1100 then return false end
+	if pd.Sea ~= 2 or pd.Level < 1000 then return false end
 	local okT, r2 = cachedCommF("Trevor", 3.5, "TalkTrevor", "2")
 	if okT and r2 == 0 then
 		State.TrevorDone = true
 		return false
 	end
 
-	local bestKey, bestPrice = nil, math.huge
-	local shopTbl
-	pcall(function() shopTbl = require(ReplicatedStorage.Shop).LEGACY_BELI_ITEMS end)
-	for key, item in pairs(State.Inventory) do
-		if type(item) == "table" and (item.Count or 0) >= 1 and (item.Type == "PhysicalMoveset" or item.Type == "Blox Fruit") then
-			local price = shopTbl and shopTbl[key] and tonumber(shopTbl[key].Price) or 0
-			if price >= 1000000 and price < 2500000 and price < bestPrice then
-				bestPrice = price
-				bestKey = key
-			end
-		end
-	end
-	if not bestKey then
-		if Config.HopFruits == true and (os.clock() - Core.StartClock) > 18 and not Fruits.FindDroppedFruit() then
+	-- Chỉ nộp trái nhóm 1M–1.99M (giữ trái hiếm như Buddha/Portal/Mythical >= 2M)
+	local picked = State.PickTrevorFruit and State.PickTrevorFruit() or nil
+	if not picked then
+		if pd.Level >= 1500 and Config.HopFruits == true and (os.clock() - Core.StartClock) > 18 and not Fruits.FindDroppedFruit() then
 			Hop.Run("Hop tìm trái >= 1M Beli mở khóa Don Swan (Sea 3)", true)
 		end
 		return false
 	end
 
-	Core.SetStatus("Trevor: Nộp trái >= 1M mở khóa Don Swan", bestKey, "Mở Don Swan")
-	Fruits.IgnoreForRaid(bestKey, 6)
-	Core.InvokeCommF("LoadFruit", bestKey)
+	local trevorPos = findNpcPos("Trevor", Vector3.new(-339.8, 331.86, 643.84))
+	Core.SetStatus("Trevor: Nộp trái " .. tostring(picked.Name) .. " mở khóa Don Swan", tostring(picked.Price) .. " Beli", "Mở Don Swan")
+	if not Move.StepTo(trevorPos + Vector3.new(0, 3, 2), 16) then
+		return true
+	end
+
+	Fruits.IgnoreForRaid(picked.Name, 8)
+	Core.InvokeCommF("LoadFruit", picked.Name)
 	task.wait(0.35)
-	Combat.EquipWeapon(nil, string.match(bestKey, "([^%-]+)$") .. " Fruit")
+	local shortFruit = picked.Short and (picked.Short .. " Fruit") or (string.match(picked.Name, "^([^%-]+)") .. " Fruit")
+	Combat.EquipWeapon(nil, shortFruit)
 	Core.InvokeCommF("TalkTrevor", "1")
 	Core.InvokeCommF("TalkTrevor", "2")
 	Core.InvokeCommF("TalkTrevor", "3")
+	invalidateCommCache("Trevor")
 	return true
 end
 
@@ -5173,7 +5447,13 @@ local function stepSea2EctoplasmPrep(wType, wName)
 	local cur = State.GetItemCount("Ectoplasm")
 	if cur < needEcto then
 		Core.SetStatus(string.format("Chuẩn bị Ectoplasm tại Cursed Ship (%d/%d)", cur, needEcto), nil, "Farm Ectoplasm")
-		Quests.FarmTarget("Ship Deckhand", Vector3.new(911, 126, 33160), wType, wName)
+		local shipMobs = { "Ship Deckhand", "Ship Engineer", "Ship Steward", "Ship Officer" }
+		local target = Combat.FindNearestEnemy(shipMobs)
+		if target then
+			Combat.EngageModel(target, wType, wName)
+		else
+			Quests.FarmTarget("Ship Deckhand", Vector3.new(911, 126, 33160), wType, wName)
+		end
 		return true
 	end
 	return false
@@ -5192,12 +5472,40 @@ local function stepUnlockSea3(wType, wName)
 		return true
 	elseif zNum == 0 then
 		if anyBossAlive("rip_indra") then
-			return fightBoss("rip_indra", Vector3.new(-1927, 38, 1286), "rip_indra (Sea 3)", wType, wName)
+			return fightBoss("rip_indra", Vector3.new(-26880.93, 22.85, 473.19), "rip_indra (Sea 3)", wType, wName)
 		end
 		Core.SetStatus("Sea 3 Unlock: Nói chuyện King Red Head kích hoạt rip_indra", nil, "Mở khóa Sea 3")
-		if Move.StepTo(Vector3.new(-1927, 38, 1286), 14) then
+		local _, myHrp = Move.GetCharParts()
+		local redHeadPos = findNpcPos("King Red Head", Vector3.new(-1928.5, 12.2, 1738.3))
+		if myHrp and myHrp.Position.X < -20000 then
+			Move.StepTo(Vector3.new(-26880.93, 22.85, 473.19), 20)
+		elseif Move.StepTo(redHeadPos, 14) then
 			Core.InvokeCommF("ZQuestProgress", "Begin")
+			invalidateCommCache("ZQuest")
 		end
+		return true
+	elseif State.TrevorDone then
+		-- ZQuestProgress == nil khi đã nộp trái Trevor xong -> cần hạ Don Swan trước
+		local swanRoomPos = Vector3.new(2284.91, 15.15, 905.48)
+		if anyBossAlive("Don Swan") then
+			invalidateCommCache("ZQuest")
+			return fightBoss("Don Swan", swanRoomPos, "Don Swan (Mở khóa Sea 3)", wType, wName)
+		end
+		Core.SetStatus("Sea 3 Unlock: Đang vào phòng Don Swan kiểm tra", nil, "Mở khóa Sea 3")
+		Move.StepTo(swanRoomPos + Vector3.new(0, 12, 0), 20)
+		return true
+	end
+	return false
+end
+
+local function stepAutoFactory(wType, wName)
+	local pd = State.PlayerData
+	if pd.Sea ~= 2 or Config.AutoFactory == false then return false end
+	local enemies = workspace:FindFirstChild("Enemies")
+	local core = enemies and enemies:FindFirstChild("Core")
+	if core and Combat.IsAlive(core) then
+		Core.SetStatus("Factory Raid: Đang đập lõi Core kiếm trái!", nil, "Sự kiện Factory")
+		Combat.EngageModel(core, wType, wName, true)
 		return true
 	end
 	return false
@@ -5218,13 +5526,15 @@ local function stepRaceV2(wType, wName)
 
 	if st == 0 then
 		Core.SetStatus("Nâng Tộc V2: Nhận nhiệm vụ Alchemist", nil, "Tộc V2")
-		if Move.StepTo(Vector3.new(-2779, 73, -3577), 16) then
+		local alchPos = findNpcPos("Alchemist", Vector3.new(-2774.9, 71.7, -3568.6))
+		if Move.StepTo(alchPos, 16) then
 			Core.InvokeCommF("Alchemist", "2")
 		end
 		return true
 	elseif st == 1 then
 		local char = LocalPlayer.Character
 		local bp = LocalPlayer:FindFirstChild("Backpack")
+		local _, myHrp = Move.GetCharParts()
 		local function hasFlower(n)
 			return (char and char:FindFirstChild(n)) or (bp and bp:FindFirstChild(n))
 		end
@@ -5232,7 +5542,9 @@ local function stepRaceV2(wType, wName)
 			local f1 = workspace:FindFirstChild("Flower1")
 			if f1 and f1:IsA("BasePart") and f1.Transparency < 1 then
 				Core.SetStatus("Nâng Tộc V2: Nhặt Hoa Xanh (Flower 1)", nil, "Tộc V2")
-				Move.StepTo(f1.Position + Vector3.new(0, 2, 0), 6)
+				if Move.StepTo(f1.Position + Vector3.new(0, 2, 0), 8) then
+					fireTouchPartPair(myHrp, f1)
+				end
 				return true
 			end
 		end
@@ -5240,7 +5552,9 @@ local function stepRaceV2(wType, wName)
 			local f2 = workspace:FindFirstChild("Flower2")
 			if f2 and f2:IsA("BasePart") and f2.Transparency < 1 then
 				Core.SetStatus("Nâng Tộc V2: Nhặt Hoa Đỏ (Flower 2)", nil, "Tộc V2")
-				Move.StepTo(f2.Position + Vector3.new(0, 2, 0), 6)
+				if Move.StepTo(f2.Position + Vector3.new(0, 2, 0), 8) then
+					fireTouchPartPair(myHrp, f2)
+				end
 				return true
 			end
 		end
@@ -5249,8 +5563,11 @@ local function stepRaceV2(wType, wName)
 			Quests.FarmTarget("Zombie", Vector3.new(-5685, 48, -853), wType, wName)
 			return true
 		end
-		Core.InvokeCommF("Alchemist", "3")
-		return true
+		if hasFlower("Flower 1") and hasFlower("Flower 2") and hasFlower("Flower 3") then
+			Core.InvokeCommF("Alchemist", "3")
+			return true
+		end
+		return false
 	elseif st == 2 and pd.Beli >= 500000 then
 		Core.SetStatus("Nâng Tộc V2: Hoàn tất trả 500k cho Alchemist!", nil, "Tộc V2")
 		Core.InvokeCommF("Alchemist", "3")
@@ -5271,14 +5588,15 @@ local function stepRaceV3(wType, wName)
 
 	if st == 0 then
 		Core.SetStatus("Nâng Tộc V3: Nhận nhiệm vụ Arowe (Wenlocktoad)", nil, "Tộc V3")
-		if Move.StepTo(Vector3.new(-1972, 120, -1627), 18) then
+		local arowePos = findNpcPos("arowe", Vector3.new(-1988.9, 124.8, -70.9))
+		if Move.StepTo(arowePos, 18) then
 			Core.InvokeCommF("Wenlocktoad", "2")
 		end
 		return true
 	elseif st == 1 then
 		local race = pd.Race
 		if race == "Human" then
-			for _, bossName in ipairs({ "Diamond", "Jeremy", "Orbitus" }) do
+			for _, bossName in ipairs({ "Diamond", "Jeremy", "Fajita", "Orbitus" }) do
 				if anyBossAlive(bossName) then
 					fightBoss(bossName, nil, bossName .. " (Race V3 Human)", wType, wName)
 					return true
@@ -5288,24 +5606,58 @@ local function stepRaceV3(wType, wName)
 			local chestModels = workspace:FindFirstChild("ChestModels")
 			local _, myHrp = Move.GetCharParts()
 			if chestModels and myHrp then
+				local bestChest, bestPos, bestDist = nil, nil, math.huge
 				for _, ch in ipairs(chestModels:GetChildren()) do
 					local pos = ch:GetPivot().Position
-					Core.SetStatus("Nâng Tộc V3 Mink: Đang nhặt Rương", ch.Name, "Tộc V3")
-					Move.StepTo(pos + Vector3.new(0, 2, 0), 6)
-					Core.InvokeCommF("Wenlocktoad", "3")
+					local d = (pos - myHrp.Position).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestPos = pos
+						bestChest = ch
+					end
+				end
+				if bestChest and bestPos then
+					Core.SetStatus("Nâng Tộc V3 Mink: Đang nhặt Rương", bestChest.Name, "Tộc V3")
+					if Move.StepTo(bestPos + Vector3.new(0, 2, 0), 8) then
+						local part = bestChest:IsA("BasePart") and bestChest or bestChest:FindFirstChildWhichIsA("BasePart")
+						if part then fireTouchPartPair(myHrp, part) end
+					end
 					return true
 				end
 			end
-		elseif race == "Fishman" then
+		elseif race == "Fishman" or race == "Fish" then
 			local sbFolder = workspace:FindFirstChild("SeaBeasts")
-			local sb = sbFolder and sbFolder:FindFirstChild("SeaBeast1")
-			if sb and sb:FindFirstChild("HumanoidRootPart") then
-				Core.SetStatus("Nâng Tộc V3 Fishman: Đang đánh Sea Beast", nil, "Tộc V3")
-				Combat.EngageModel(sb, wType, wName)
-				return true
+			if sbFolder then
+				for _, sb in ipairs(sbFolder:GetChildren()) do
+					if Combat.IsAlive(sb) then
+						Core.SetStatus("Nâng Tộc V3 Fishman: Đang đánh Sea Beast", sb.Name, "Tộc V3")
+						Combat.EngageModel(sb, wType, wName, true)
+						return true
+					end
+				end
+			end
+		elseif race == "Skypiea" or race == "Angel" then
+			local _, myHrp = Move.GetCharParts()
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer then
+					local dFolder = plr:FindFirstChild("Data")
+					local rVal = dFolder and dFolder:FindFirstChild("Race")
+					local rStr = rVal and tostring(rVal.Value) or ""
+					if string.find(rStr, "Sky", 1, true) or string.find(rStr, "Angel", 1, true) then
+						local pChar = plr.Character
+						local pHrp = pChar and pChar:FindFirstChild("HumanoidRootPart")
+						local pHum = pChar and pChar:FindFirstChildOfClass("Humanoid")
+						if myHrp and pHrp and pHum and pHum.Health > 0 and (pHrp.Position - myHrp.Position).Magnitude <= 3500 then
+							Core.SetStatus("Nâng Tộc V3 Skypiea: Đuổi đánh tộc Sky", plr.Name, "Tộc V3")
+							Move.StepTo(pHrp.Position + Vector3.new(0, 8, 0), 10)
+							Combat.AttackNearby(pChar)
+							return true
+						end
+					end
+				end
 			end
 		end
-		Core.InvokeCommF("Wenlocktoad", "3")
+		return false
 	elseif st == 2 and pd.Beli >= 2000000 then
 		Core.SetStatus("Nâng Tộc V3: Thanh toán 2M lên V3!", nil, "Tộc V3")
 		Core.InvokeCommF("Wenlocktoad", "3")
@@ -5762,35 +6114,37 @@ end
 -- ============================================================================
 local BossDropsTable = {
 	-- Sea 1
-	{ Names = { "Saber Expert" }, Sea = 1, Drops = { { Name = "Saber", Wanted = true } }, Pos = Vector3.new(-1458, 30, -51) },
-	{ Names = { "The Saw" }, Sea = 1, Drops = { { Name = "Shark Saw" } }, Pos = Vector3.new(-773, 5, 1605) },
-	{ Names = { "Vice Admiral" }, Sea = 1, Drops = { { Name = "Coat", Accessory = true } }, Pos = Vector3.new(-5078, 99.6, 4402) },
-	{ Names = { "Warden", "Chief Warden" }, Sea = 1, Drops = { { Name = "Wardens Sword", Wanted = true } }, Pos = Vector3.new(5623, 5, 734) },
-	{ Names = { "Swan" }, Sea = 1, Drops = { { Name = "Pink Coat", Accessory = true } }, Pos = Vector3.new(5230, 39, 750) },
-	{ Names = { "Magma Admiral", "Magma General" }, Sea = 1, Drops = { { Name = "Magma Blaster", Wanted = true } }, Pos = Vector3.new(-5626, 55, 8623) },
-	{ Names = { "Fishman Lord" }, Sea = 1, Drops = { { Name = "Trident" } }, Pos = Vector3.new(61353, 62, 1029) },
-	{ Names = { "Wysper" }, Sea = 1, Drops = { { Name = "Bazooka", Wanted = true } }, Pos = Vector3.new(-7925, 5550, -636) },
-	{ Names = { "Thunder God" }, Sea = 1, Drops = { { Name = "Pole (1st Form)", Wanted = true } }, Pos = Vector3.new(-7748, 5658, -2273) },
-	{ Names = { "Cyborg" }, Sea = 1, Drops = { { Name = "Cool Shades", Accessory = true } }, Pos = Vector3.new(6130, 10, 3915) },
-	{ Names = { "Greybeard" }, Sea = 1, Drops = { { Name = "Dark Coat", Accessory = true } }, Pos = Vector3.new(-4955, 80, 4290) },
+	{ Names = { "Saber Expert" }, Sea = 1, MinLv = 200, Drops = { { Name = "Saber", Wanted = true } }, Pos = Vector3.new(-1458, 30, -51) },
+	{ Names = { "The Saw" }, Sea = 1, MinLv = 100, Drops = { { Name = "Shark Saw" } }, Pos = Vector3.new(-773, 5, 1605) },
+	{ Names = { "Vice Admiral" }, Sea = 1, MinLv = 130, Drops = { { Name = "Coat", Accessory = true } }, Pos = Vector3.new(-5078, 99.6, 4402) },
+	{ Names = { "Warden", "Chief Warden" }, Sea = 1, MinLv = 190, Drops = { { Name = "Wardens Sword", Wanted = true } }, Pos = Vector3.new(5623, 5, 734) },
+	{ Names = { "Swan" }, Sea = 1, MinLv = 225, Drops = { { Name = "Pink Coat", Accessory = true } }, Pos = Vector3.new(5230, 39, 750) },
+	{ Names = { "Magma Admiral", "Magma General" }, Sea = 1, MinLv = 325, Drops = { { Name = "Magma Blaster", Wanted = true } }, Pos = Vector3.new(-5626, 55, 8623) },
+	{ Names = { "Fishman Lord" }, Sea = 1, MinLv = 400, Drops = { { Name = "Trident" } }, Pos = Vector3.new(61353, 62, 1029) },
+	{ Names = { "Wysper" }, Sea = 1, MinLv = 475, Drops = { { Name = "Bazooka", Wanted = true } }, Pos = Vector3.new(-7925, 5550, -636) },
+	{ Names = { "Thunder God" }, Sea = 1, MinLv = 550, Drops = { { Name = "Pole (1st Form)", Wanted = true } }, Pos = Vector3.new(-7748, 5658, -2273) },
+	{ Names = { "Cyborg" }, Sea = 1, MinLv = 650, Drops = { { Name = "Cool Shades", Accessory = true } }, Pos = Vector3.new(6130, 10, 3915) },
+	{ Names = { "Greybeard" }, Sea = 1, MinLv = 500, Drops = { { Name = "Dark Coat", Accessory = true } }, Pos = Vector3.new(-4955, 80, 4290) },
 	-- Sea 2
-	{ Names = { "Diamond" }, Sea = 2, Drops = { { Name = "Longsword", Wanted = true } }, Pos = Vector3.new(-1711, 211, -97) },
-	{ Names = { "Jeremy" }, Sea = 2, Drops = { { Name = "Black Spikey Coat", Accessory = true } }, Pos = Vector3.new(2338, 451, 700) },
-	{ Names = { "Orbitus", "Fajita" }, Sea = 2, Drops = { { Name = "Gravity Blade", Wanted = true } }, Pos = Vector3.new(-2139, 76, -4327) },
-	{ Names = { "Smoke Admiral" }, Sea = 2, Drops = { { Name = "Flail", Wanted = true } }, Pos = Vector3.new(-4857, 234, -5583) },
+	{ Names = { "Diamond" }, Sea = 2, MinLv = 720, Drops = { { Name = "Longsword", Wanted = true } }, Pos = Vector3.new(-1711, 211, -97) },
+	{ Names = { "Jeremy" }, Sea = 2, MinLv = 800, Drops = { { Name = "Black Spikey Coat", Accessory = true } }, Pos = Vector3.new(2338, 451, 700) },
+	{ Names = { "Orbitus", "Fajita" }, Sea = 2, MinLv = 875, Drops = { { Name = "Gravity Blade", Wanted = true } }, Pos = Vector3.new(-2139, 76, -4327) },
+	{ Names = { "Smoke Admiral" }, Sea = 2, MinLv = 1075, Drops = { { Name = "Flail", Wanted = true } }, Pos = Vector3.new(-4857, 234, -5583) },
 	{
 		Names = { "Don Swan" },
 		Sea = 2,
+		MinLv = 1000,
 		Drops = { { Name = "Swan Glasses", Accessory = true } },
 		ExtraCheck = function()
-			return State.TrevorDone or State.PlayerData.Level >= 1100
+			return State.TrevorDone == true
 		end,
 		RequireExtraToHunt = true,
-		Pos = Vector3.new(-288, 306, 598),
+		Pos = Vector3.new(2284.91, 15.15, 905.48),
 	},
 	{
 		Names = { "Awakened Ice Admiral" },
 		Sea = 2,
+		MinLv = 1250,
 		Drops = { { Name = "Rengoku", Wanted = true } },
 		ExtraCheck = function()
 			return not Progress.MeleeOwned["Death Step"] and not State.LibraryUnlocked and not State.HasItem("Library Key")
@@ -5800,6 +6154,7 @@ local BossDropsTable = {
 	{
 		Names = { "Tide Keeper" },
 		Sea = 2,
+		MinLv = 1350,
 		Drops = { { Name = "Dragon Trident" } },
 		ExtraCheck = function()
 			return not Progress.MeleeOwned["Sharkman Karate"] and not State.HasItem("Water Key")
@@ -5809,6 +6164,7 @@ local BossDropsTable = {
 	{
 		Names = { "Darkbeard" },
 		Sea = 2,
+		MinLv = 1000,
 		Drops = { { Name = "Dark Coat", Accessory = true } },
 		ExtraCheck = function()
 			return State.GetItemCount("Dark Fragment") < 2
@@ -5816,16 +6172,16 @@ local BossDropsTable = {
 		Pos = Vector3.new(3780, 15, -3500),
 	},
 	-- Sea 3
-	{ Names = { "Stone" }, Sea = 3, Drops = { { Name = "Pilot Helmet", Accessory = true } }, Pos = Vector3.new(-1049, 40, 6791) },
-	{ Names = { "Island Empress", "Hydra Leader" }, Sea = 3, Drops = { { Name = "Venom Bow", Wanted = true } }, Pos = Vector3.new(5821, 1019, -73) },
-	{ Names = { "Kilo Admiral" }, Sea = 3, Drops = { { Name = "Lei", Accessory = true } }, Pos = Vector3.new(2904, 509, -7349) },
-	{ Names = { "Captain Elephant" }, Sea = 3, Drops = { { Name = "Twin Hooks" } }, Pos = Vector3.new(-13393, 319, -8423) },
-	{ Names = { "Beautiful Pirate" }, Sea = 3, Drops = { { Name = "Canvander" } }, Pos = Vector3.new(5312, 20, -10) },
-	{ Names = { "Cake Queen" }, Sea = 3, Drops = { { Name = "Buddy Sword" } }, Pos = Vector3.new(-715, 381, -11010) },
-	{ Names = { "rip_indra True Form" }, Sea = 3, Drops = { { Name = "Valkyrie Helm", Priority = true, Accessory = true }, { Name = "Dark Dagger" } }, Pos = Vector3.new(-5360, 424, -2735) },
-	{ Names = { "Dough King" }, Sea = 3, Drops = { { Name = "Mirror Fractal", Priority = true }, { Name = "Spikey Trident" }, { Name = "Pale Scarf", Accessory = true } }, Pos = Vector3.new(-2150, 70, -12330) },
-	{ Names = { "Cake Prince" }, Sea = 3, Drops = { { Name = "Spikey Trident" }, { Name = "Pale Scarf", Accessory = true } }, Pos = Vector3.new(-2150, 70, -12330) },
-	{ Names = { "Soul Reaper" }, Sea = 3, Drops = { { Name = "Hallow Scythe" } }, Pos = Vector3.new(-9520, 315, 6680) },
+	{ Names = { "Stone" }, Sea = 3, MinLv = 1500, Drops = { { Name = "Pilot Helmet", Accessory = true } }, Pos = Vector3.new(-1049, 40, 6791) },
+	{ Names = { "Island Empress", "Hydra Leader" }, Sea = 3, MinLv = 1600, Drops = { { Name = "Venom Bow", Wanted = true } }, Pos = Vector3.new(5821, 1019, -73) },
+	{ Names = { "Kilo Admiral" }, Sea = 3, MinLv = 1700, Drops = { { Name = "Lei", Accessory = true } }, Pos = Vector3.new(2904, 509, -7349) },
+	{ Names = { "Captain Elephant" }, Sea = 3, MinLv = 1800, Drops = { { Name = "Twin Hooks" } }, Pos = Vector3.new(-13393, 319, -8423) },
+	{ Names = { "Beautiful Pirate" }, Sea = 3, MinLv = 1900, Drops = { { Name = "Canvander" } }, Pos = Vector3.new(5312, 20, -10) },
+	{ Names = { "Cake Queen" }, Sea = 3, MinLv = 2100, Drops = { { Name = "Buddy Sword" } }, Pos = Vector3.new(-715, 381, -11010) },
+	{ Names = { "rip_indra True Form" }, Sea = 3, MinLv = 1800, Drops = { { Name = "Valkyrie Helm", Priority = true, Accessory = true }, { Name = "Dark Dagger" } }, Pos = Vector3.new(-5360, 424, -2735) },
+	{ Names = { "Dough King" }, Sea = 3, MinLv = 2000, Drops = { { Name = "Mirror Fractal", Priority = true }, { Name = "Spikey Trident" }, { Name = "Pale Scarf", Accessory = true } }, Pos = Vector3.new(-2150, 70, -12330) },
+	{ Names = { "Cake Prince" }, Sea = 3, MinLv = 2000, Drops = { { Name = "Spikey Trident" }, { Name = "Pale Scarf", Accessory = true } }, Pos = Vector3.new(-2150, 70, -12330) },
+	{ Names = { "Soul Reaper" }, Sea = 3, MinLv = 2000, Drops = { { Name = "Hallow Scythe" } }, Pos = Vector3.new(-9520, 315, 6680) },
 }
 
 local function shouldHuntBossEntry(entry, priorityPass)
@@ -5862,19 +6218,33 @@ local function stepUnlockKeysAndBosses(wType, wName)
 	if (os.clock() - Special.LastKeyAction) >= 3 then
 		if State.HasItem("Library Key") then
 			Special.LastKeyAction = os.clock()
-			Combat.EquipWeapon(nil, "Library Key")
-			local okOpen, resOpen = Core.InvokeCommF("OpenLibrary")
-			if okOpen and resOpen ~= false then
-				State.LibraryUnlocked = true
+			Core.SetStatus("Mở cửa Library (Death Step) bằng Library Key", nil, "Mở khóa Võ")
+			local map = workspace:FindFirstChild("Map")
+			local door = map and map:FindFirstChild("IceCastle") and map.IceCastle:FindFirstChild("Hall")
+				and map.IceCastle.Hall:FindFirstChild("LibraryDoor") and map.IceCastle.Hall.LibraryDoor:FindFirstChild("PhoeyuDoor")
+			local doorPos = (door and door:IsA("BasePart") and door.Position) or Vector3.new(6371, 297, -6841)
+			if Move.GoToSync(CFrame.new(doorPos + Vector3.new(0, 2, 3)), 16, 25) then
+				local _, myHrp = Move.GetCharParts()
+				Combat.EquipWeapon(nil, "Library Key")
+				if door and door:IsA("BasePart") then fireTouchPartPair(myHrp, door) end
+				local okOpen, resOpen = Core.InvokeCommF("OpenLibrary")
+				if (door and door:IsA("BasePart") and door.CanCollide == false) or (okOpen and resOpen ~= false) then
+					State.LibraryUnlocked = true
+				end
 			end
+			return true
 		elseif State.HasItem("Hidden Key") and not State.HasItem("Rengoku") then
 			Special.LastKeyAction = os.clock()
-			Combat.EquipWeapon(nil, "Hidden Key")
-			Core.InvokeCommF("OpenRengoku")
+			Core.SetStatus("Mở rương ẩn Ice Castle lấy kiếm Rengoku", nil, "Mở khóa Kiếm")
+			if Move.GoToSync(CFrame.new(6571, 297, -6965), 14, 25) then
+				Combat.EquipWeapon(nil, "Hidden Key")
+				Core.InvokeCommF("OpenRengoku")
+			end
+			return true
 		elseif State.HasItem("Water Key") and not Progress.MeleeOwned["Sharkman Karate"] then
 			Special.LastKeyAction = os.clock()
 			Core.SetStatus("Mang Water Key về cho Sharkman Teacher", nil, "Mở khóa Võ")
-			local pos = findNpcPos("Sharkman Teacher", Vector3.new(-2604, 239, -10815))
+			local pos = findNpcPos("Sharkman Teacher", Vector3.new(-2602.40, 239.22, -10314.75))
 			if Move.GoToSync(CFrame.new(pos + Vector3.new(0, 3, 2)), 12, 20) then
 				Combat.EquipWeapon(nil, "Water Key")
 				Core.InvokeCommF("BuySharkmanKarate", true)
@@ -5884,11 +6254,11 @@ local function stepUnlockKeysAndBosses(wType, wName)
 		end
 	end
 
-	-- Quét toàn bộ Boss đang có mặt ở Sea hiện tại bất kể Level (chỉ giữ Boss chưa đủ đồ; ưu tiên Vũ khí/Key trước, Phụ kiện sau)
+	-- Quét Boss hợp cấp theo Sea hiện tại (không lao vào boss quá cấp như Ice Admiral Lv1400 lúc mới Lv700)
 	for _, priorityPass in ipairs({ true, false }) do
 		for _, entry in ipairs(BossDropsTable) do
 			local bossKey = entry.Names[1]
-			if entry.Sea == pd.Sea and (Special.BossSkipUntil[bossKey] or 0) <= os.clock() then
+			if entry.Sea == pd.Sea and pd.Level >= (entry.MinLv or 1) and (Special.BossSkipUntil[bossKey] or 0) <= os.clock() then
 				if shouldHuntBossEntry(entry, priorityPass) then
 					local alive, matchedName = anyBossAlive(entry.Names)
 					if alive then
@@ -6278,10 +6648,11 @@ function Special.Step(wType, wName)
 	if stepUnlockSea2(wType, wName) then return true end
 	if stepTrevorGift() then return true end
 	if stepBartilo(wType, wName) then return true end
+	if stepUnlockSea3(wType, wName) then return true end
+	if stepAutoFactory(wType, wName) then return true end
 	if stepRaceV2(wType, wName) then return true end
 	if stepRaceV3(wType, wName) then return true end
 	if stepSea2EctoplasmPrep(wType, wName) then return true end
-	if stepUnlockSea3(wType, wName) then return true end
 	if stepUseSummonItemsAndColors(wType, wName) then return true end
 	if stepPullLeverMirage() then return true end
 	if stepSaber(wType, wName) then return true end
