@@ -381,41 +381,6 @@ local function registerPreExistingUnit(model)
     return idx
 end
 
--- Built-in auto reload on teleport / Play Again (no AutoExecute folder required!)
-local function armTeleportQueue(force)
-    local env = (type(getgenv) == "function" and getgenv()) or _G
-    if env.__TTD_Macro_TeleportArmed and not force then return end
-    local qot = queue_on_teleport or queueonteleport
-        or (syn and syn.queue_on_teleport)
-        or (fluxus and fluxus.queue_on_teleport)
-    if type(qot) == "function" then
-        env.__TTD_Macro_TeleportArmed = true
-        pcall(qot, [[
-            repeat task.wait(0.2) until game:IsLoaded()
-            local env = (type(getgenv) == "function" and getgenv()) or _G
-            if env.__TTD_Macro_AutoReloadRan then return end
-            if type(isfile) == "function" and isfile("TTD_Macro/main.lua") then
-                if isfile("TTD_Macro/state.json") then
-                    local ok, st = pcall(function()
-                        return game:GetService("HttpService"):JSONDecode(readfile("TTD_Macro/state.json"))
-                    end)
-                    if ok and type(st) == "table" and st.keepAlive == false then
-                        return
-                    end
-                end
-                env.__TTD_Macro_AutoReloadRan = true
-                local fn, err = loadstring(readfile("TTD_Macro/main.lua"))
-                if fn then
-                    fn()
-                else
-                    warn("[TTD_Macro] Auto reload failed:", err)
-                end
-            end
-        ]])
-    end
-end
-armTeleportQueue(false)
-
 -- ==========================================
 -- PURE INSTANCE/SIGNAL OBSERVER RECORDING (ZERO HOOKS)
 -- ==========================================
@@ -906,8 +871,7 @@ local autoLoopThread = task.spawn(function()
                         replayedThisMatch = true
                         State.keepAlive = true
                         saveState()
-                        armTeleportQueue(true)
-                        setStatus("Het tran -> Auto Play Again + Reload...")
+                        setStatus("Het tran -> Auto Play Again...")
                         task.wait(1.0)
                         if alive and State.autoReplay then
                             -- Use rawFireServer directly so IsVaild() never blocks PlayMatchAgain!
@@ -923,9 +887,7 @@ local autoLoopThread = task.spawn(function()
                                 task.wait(0.25)
                             end
 
-                            if queueStarted and alive then
-                                setStatus("Dang vao tran moi (Tu dong load lai)...")
-                            elseif not queueStarted and alive then
+                            if not queueStarted and alive then
                                 setStatus("Play Again khong phan hoi -> Thu ve Lobby hoac cho...")
                                 if playAgainBtn.Parent and playAgainBtn.Text == "Cancel Play Again" and type(firesignal) == "function" then
                                     pcall(firesignal, playAgainBtn.Activated)
@@ -1315,7 +1277,7 @@ local function refreshTogglesUI()
     AutoSkipBtn.Text = "Auto Skip Wave: " .. (State.autoSkip and "ON" or "OFF")
     AutoSkipBtn.BackgroundColor3 = State.autoSkip and onColor or offColor
 
-    AutoReplayBtn.Text = "Auto Replay + Reload: " .. (State.autoReplay and "ON" or "OFF")
+    AutoReplayBtn.Text = "Auto Replay (Play Again): " .. (State.autoReplay and "ON" or "OFF")
     AutoReplayBtn.BackgroundColor3 = State.autoReplay and onColor or offColor
 
     AutoSpeedBtn.Text = "Auto Speed: " .. (State.autoSpeed and "ON" or "OFF")
